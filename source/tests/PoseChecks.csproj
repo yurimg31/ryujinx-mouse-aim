@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <RyujinxRoot Condition="'$(RyujinxRoot)' == ''">$(MSBuildThisFileDirectory)../..</RyujinxRoot>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="$(RyujinxRoot)/src/Ryujinx.HLE/Ryujinx.HLE.csproj" />
+    <Compile Include="$(RyujinxRoot)/src/Ryujinx.Input/HLE/MouseGyroPose.cs" Link="MouseGyroPose.cs" />
+    <Compile Include="$(RyujinxRoot)/src/Ryujinx.Input/HLE/YawRateWindow.cs" Link="YawRateWindow.cs" />
+    <Compile Include="$(RyujinxRoot)/src/Ryujinx.Input/HLE/MouseAimBindings.cs" Link="MouseAimBindings.cs" />
+  </ItemGroup>
+</Project>

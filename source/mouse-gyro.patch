@@ -1,0 +1,751 @@
+diff --git a/src/Ryujinx.Input/HLE/NpadManager.cs b/src/Ryujinx.Input/HLE/NpadManager.cs
+--- a/src/Ryujinx.Input/HLE/NpadManager.cs
++++ b/src/Ryujinx.Input/HLE/NpadManager.cs
+@@ -21,6 +21,7 @@
+     public partial class NpadManager : IDisposable
+     {
+         private readonly CemuHookClient _cemuHookClient;
++        private readonly SplatoonMouseAim _mouseAim = SplatoonMouseAim.Create();
+ 
+         private readonly Lock _lock = new();
+ 
+@@ -392,6 +393,11 @@
+                 _hleMotionStates.Clear();
+ 
+                 KeyboardInput? hleKeyboardInput = null;
++                bool mouseAimEligible = _mouseAim != null && _inputUpdateBlockCount == 0 &&
++                    _device.Processes.ActiveApplication?.ProgramId == 0x0100C2500FC20000UL &&
++                    _inputConfig.Any(config => (int)config.PlayerIndex == 0 && config is StandardKeyboardInputConfig &&
++                        config.ControllerType == ControllerType.ProController);
++                _mouseAim?.Poll(mouseAimEligible);
+ 
+                 foreach (InputConfig inputConfig in _inputConfig)
+                 {
+@@ -421,6 +427,10 @@
+                         SixAxisInput altMotionState = isJoyconPair ? controller.GetHLEMotionState(true) : default;
+ 
+                         motionState = (controller.GetHLEMotionState(), altMotionState);
++                        if (mouseAimEligible && (int)playerIndex == 0)
++                        {
++                            _mouseAim.Apply(ref inputState, ref motionState.Item1);
++                        }
+                     }
+                     else
+                     {
+@@ -524,6 +534,7 @@
+                     if (!_isDisposed)
+                     {
+                         _cemuHookClient.Dispose();
++                        _mouseAim?.Dispose();
+ 
+                         _gamepadDriver.OnGamepadConnected -= HandleOnGamepadConnected;
+                         _gamepadDriver.OnGamepadDisconnected -= HandleOnGamepadDisconnected;
+diff --git a/src/Ryujinx.Input/HLE/MouseGyroPose.cs b/src/Ryujinx.Input/HLE/MouseGyroPose.cs
+new file mode 100644
+--- /dev/null
++++ b/src/Ryujinx.Input/HLE/MouseGyroPose.cs
+@@ -0,0 +1,82 @@
++using Ryujinx.HLE.HOS.Services.Hid;
++using System;
++using System.Numerics;
++
++namespace Ryujinx.Input.HLE
++{
++    // Flat controller. The Switch six-axis API uses turns, turns/s and gravity in g.
++    // See Kalamar engine/runtime/mouse_gyro.c (MIT), flat world-yaw mode.
++    internal sealed class MouseGyroPose
++    {
++        private double _yaw;
++        private double _pitch;
++        private double _targetPitch;
++        private double _recentPitch;
++        private Vector3 _turns;
++        private readonly float[] _axes = new float[9];
++        private readonly YawRateWindow _yawRate = new();
++
++        internal void Reset()
++        {
++            _yaw = _pitch = _targetPitch = _recentPitch = 0;
++            _turns = default;
++            _yawRate.Reset();
++        }
++
++        internal SixAxisInput Sample(long dx, long dy, double seconds, double degreesPerCount)
++            => Sample(dx, dy, seconds, degreesPerCount, degreesPerCount, false);
++
++        internal SixAxisInput Sample(long dx, long dy, double seconds, double gainX, double gainY, bool continuous, bool pitchLead = false)
++        {
++            double yawStep = -dx * gainX * Math.PI / 180;
++            const double limit = 80 * Math.PI / 180;
++            double target = Math.Clamp(_targetPitch - dy * gainY * Math.PI / 180, -limit, limit);
++            double pitch = target;
++            if (pitchLead && seconds > 0 && seconds <= .05)
++            {
++                // Estimate recent displacement over 16 ms. Bound the transient to 1.5
++                // degrees and keep the actual mouse position independent of the estimate.
++                const double window = .016;
++                double decay = Math.Exp(-seconds / window);
++                double change = target - _targetPitch;
++                if (change * _recentPitch < 0) _recentPitch = 0;
++                _recentPitch = decay * _recentPitch + (1 - decay) * change * window / seconds;
++                pitch = Math.Clamp(target + Math.Clamp(_recentPitch, -Math.PI / 120, Math.PI / 120), -limit, limit);
++                if (Math.Abs(target) == limit) _recentPitch = 0;
++            }
++            else
++            {
++                _recentPitch = 0;
++            }
++            _targetPitch = target;
++            double middle = (_pitch + pitch) / 2;
++            Vector3 step = new((float)((pitch - _pitch) / Math.Tau),
++                (float)(yawStep * Math.Sin(middle) / Math.Tau),
++                (float)(yawStep * Math.Cos(middle) / Math.Tau));
++            _yaw = Math.IEEERemainder(_yaw + yawStep, Math.Tau);
++            _pitch = pitch;
++            // Kalamar body-yaw mode 2 keeps the horizontal rate on the device's
++            // vertical axis. Its projection onto gravity remains the requested turn.
++            if (continuous)
++                step = new Vector3(step.X, 0, (float)(yawStep / (Math.Tau * Math.Cos(middle))));
++            _turns += step;
++            Vector3 rate = seconds > 0 ? step / (float)seconds : default;
++            if (continuous)
++                rate.Z = _yawRate.Update(step.Z, seconds);
++
++            float cy = (float)Math.Cos(_yaw), sy = (float)Math.Sin(_yaw);
++            float cp = (float)Math.Cos(pitch), sp = (float)Math.Sin(pitch);
++            // The guest expects each consecutive triple to describe one controller axis.
++            _axes[0] = cy;       _axes[1] = sy;       _axes[2] = 0;
++            _axes[3] = -sy * cp; _axes[4] = cy * cp;  _axes[5] = sp;
++            _axes[6] = sy * sp;  _axes[7] = -cy * sp; _axes[8] = cp;
++            return new SixAxisInput
++            {
++                Orientation = _axes,
++                Accelerometer = new Vector3(0, -sp, -cp),
++                Gyroscope = rate,
++                Rotation = _turns,
++            };
++        }
++    }
++}
+diff --git a/src/Ryujinx.Input/HLE/SplatoonMouseAim.cs b/src/Ryujinx.Input/HLE/SplatoonMouseAim.cs
+new file mode 100644
+--- /dev/null
++++ b/src/Ryujinx.Input/HLE/SplatoonMouseAim.cs
+@@ -0,0 +1,81 @@
++using Ryujinx.HLE.HOS.Services.Hid;
++using Ryujinx.Common.Logging;
++using System;
++using System.Diagnostics;
++
++namespace Ryujinx.Input.HLE
++{
++    internal sealed class SplatoonMouseAim : IDisposable
++    {
++        private MouseAimOptions _options;
++        private readonly MouseGyroPose _pose = new();
++        private Win32MouseCapture _capture;
++        private bool _toggleDown, _resetDown;
++        private long _tick;
++        private bool _wasEligible;
++
++        internal static SplatoonMouseAim Create()
++        {
++            return OperatingSystem.IsWindows() ? new SplatoonMouseAim() : null;
++        }
++
++        internal void Poll(bool eligible)
++        {
++            if (!eligible || !MouseAimOptions.Current.Enabled)
++            {
++                Release();
++                _wasEligible = false;
++                return;
++            }
++            _options = MouseAimOptions.Current;
++            if (eligible && !_wasEligible)
++            {
++                Logger.Info?.PrintMsg(LogClass.Hid, $"Splatoon mouse gyro ready (capture key 0x{_options.ToggleKey:X2}).");
++                _toggleDown = Win32MouseCapture.Down(_options.ToggleKey);
++            }
++            _wasEligible = eligible;
++            nint foreground = eligible ? Win32MouseCapture.Foreground() : 0;
++            bool toggle = Win32MouseCapture.Down(_options.ToggleKey);
++            if (foreground == 0 || _capture?.Ended == true)
++            {
++                Release();
++            }
++            else if (toggle && !_toggleDown)
++            {
++                if (_capture != null) Release();
++                else
++                {
++                    _pose.Reset();
++                    _resetDown = false;
++                    _tick = Stopwatch.GetTimestamp();
++                    _capture = new Win32MouseCapture(foreground);
++                }
++            }
++            _toggleDown = toggle;
++        }
++
++        internal void Apply(ref GamepadInput pad, ref SixAxisInput sensor)
++        {
++            if (_capture?.Ready != true) return;
++            var (dx, dy) = _capture.Consume();
++            pad.Buttons |= _options.Buttons.Map(Win32MouseCapture.ReadPressedMask());
++            bool reset = (pad.Buttons & ControllerKeys.Y) != 0;
++            if (reset && !_resetDown) _pose.Reset();
++            _resetDown = reset;
++            long now = Stopwatch.GetTimestamp();
++            double seconds = (double)(now - _tick) / Stopwatch.Frequency;
++            _tick = now;
++            // Drop an interrupted sampling interval rather than replaying a pause as one large turn.
++            if (seconds > 0.25 || seconds <= 0) dx = dy = 0;
++            sensor = _pose.Sample(dx, dy, seconds, _options.Horizontal, _options.Vertical, _options.Continuous, _options.PitchLead);
++        }
++
++        private void Release()
++        {
++            _capture?.Dispose();
++            _capture = null;
++        }
++
++        public void Dispose() => Release();
++    }
++}
+diff --git a/src/Ryujinx.Input/HLE/Win32MouseCapture.cs b/src/Ryujinx.Input/HLE/Win32MouseCapture.cs
+new file mode 100644
+--- /dev/null
++++ b/src/Ryujinx.Input/HLE/Win32MouseCapture.cs
+@@ -0,0 +1,175 @@
++using Ryujinx.Common.Logging;
++using System;
++using System.Runtime.InteropServices;
++using System.Threading;
++
++namespace Ryujinx.Input.HLE
++{
++    // Only the foreground game owns the capture. The message queue has its own
++    // thread so losing focus releases the cursor even while emulation is paused.
++    internal sealed unsafe class Win32MouseCapture : IDisposable
++    {
++        private const uint Input = 0x00ff, ReadInput = 0x10000003;
++        private const uint RemoveDevice = 1, NoLegacyMouse = 0x30;
++        private readonly Thread _thread;
++        private readonly nint _gameWindow;
++        private readonly object _lock = new();
++        private long _dx, _dy;
++        private volatile bool _stop;
++        internal volatile bool Ready;
++        internal volatile bool Ended;
++
++        [StructLayout(LayoutKind.Sequential)]
++        private struct Device { public ushort Page, Usage; public uint Flags; public nint Target; }
++        [StructLayout(LayoutKind.Sequential)]
++        private struct Point { public int X, Y; }
++        [StructLayout(LayoutKind.Sequential)]
++        private struct Rect { public int Left, Top, Right, Bottom; }
++        [StructLayout(LayoutKind.Sequential)]
++        private struct Message
++        {
++            public nint Window; public uint Id; public nuint WParam; public nint LParam;
++            public uint Time; public Point Point; public uint Private;
++        }
++        [StructLayout(LayoutKind.Sequential)]
++        private struct Header { public uint Type, Size; public nint Device, WParam; }
++        [StructLayout(LayoutKind.Explicit, Size = 24)]
++        private struct Mouse
++        {
++            [FieldOffset(0)] public ushort Flags;
++            [FieldOffset(12)] public int X;
++            [FieldOffset(16)] public int Y;
++        }
++        [StructLayout(LayoutKind.Sequential)]
++        private struct Packet { public Header Header; public Mouse Mouse; }
++
++        [DllImport("user32")] private static extern nint GetForegroundWindow();
++        [DllImport("user32")] private static extern uint GetWindowThreadProcessId(nint window, out uint id);
++        [DllImport("user32")] private static extern short GetAsyncKeyState(int key);
++        [DllImport("user32", CharSet = CharSet.Unicode)] private static extern nint CreateWindowExW(uint ex, string cls, string name, uint style, int x, int y, int width, int height, nint parent, nint menu, nint instance, nint param);
++        [DllImport("user32")] private static extern bool DestroyWindow(nint window);
++        [DllImport("user32")] private static extern bool RegisterRawInputDevices(Device* devices, uint count, uint size);
++        [DllImport("user32")] private static extern uint GetRegisteredRawInputDevices(Device* devices, ref uint count, uint size);
++        [DllImport("user32")] private static extern uint GetRawInputData(nint input, uint command, Packet* packet, ref uint size, uint headerSize);
++        [DllImport("user32")] private static extern bool PeekMessageW(out Message msg, nint window, uint min, uint max, uint remove);
++        [DllImport("user32")] private static extern nint DispatchMessageW(ref Message msg);
++        [DllImport("user32")] private static extern bool GetClientRect(nint window, out Rect rect);
++        [DllImport("user32")] private static extern bool ClientToScreen(nint window, ref Point point);
++        [DllImport("user32")] private static extern bool ClipCursor(Rect* rect);
++        [DllImport("user32")] private static extern bool GetClipCursor(out Rect rect);
++        [DllImport("user32")] private static extern uint MsgWaitForMultipleObjectsEx(uint count, nint handles, uint timeout, uint wakeMask, uint flags);
++
++        internal static bool Down(int key) => GetAsyncKeyState(key) < 0;
++        private static readonly int[] MouseVirtualKeys = { 1, 2, 4, 5, 6 }; // Left, right, middle, X1, X2.
++        internal static int ReadPressedMask()
++        {
++            int mask = 0;
++            for (int i = 0; i < MouseVirtualKeys.Length; i++)
++                if (Down(MouseVirtualKeys[i])) mask |= 1 << i;
++            return mask;
++        }
++        internal static nint Foreground()
++        {
++            nint window = GetForegroundWindow();
++            GetWindowThreadProcessId(window, out uint pid);
++            return pid == (uint)Environment.ProcessId ? window : 0;
++        }
++
++        internal Win32MouseCapture(nint gameWindow)
++        {
++            _gameWindow = gameWindow;
++            _thread = new Thread(Run) { IsBackground = true, Name = "Mouse gyro input" };
++            _thread.Start();
++        }
++
++        internal (long X, long Y) Consume()
++        {
++            lock (_lock)
++            {
++                var result = (_dx, _dy);
++                _dx = _dy = 0;
++                return result;
++            }
++        }
++
++        private static bool TryGetMouseRegistration(out Device previous)
++        {
++            previous = default;
++            uint count = 0;
++            if (GetRegisteredRawInputDevices(null, ref count, (uint)sizeof(Device)) == uint.MaxValue) return false;
++            if (count == 0) return true;
++            Device[] devices = new Device[count];
++            fixed (Device* p = devices)
++            {
++                uint read = GetRegisteredRawInputDevices(p, ref count, (uint)sizeof(Device));
++                if (read == uint.MaxValue) return false;
++                for (int i = 0; i < read; i++)
++                {
++                    if (devices[i].Page == 1 && devices[i].Usage == 2) previous = devices[i];
++                }
++            }
++            return true;
++        }
++
++        private void Run()
++        {
++            nint window = 0;
++            Device previous = default;
++            Rect oldClip = default, clip = default;
++            bool registered = false, clipped = false;
++            try
++            {
++                window = CreateWindowExW(0, "STATIC", "", 0, 0, 0, 0, 0, -3, 0, 0, 0);
++                if (window == 0 || Foreground() != _gameWindow || !TryGetMouseRegistration(out previous)) return;
++                Device device = new() { Page = 1, Usage = 2, Flags = NoLegacyMouse, Target = window };
++                registered = RegisterRawInputDevices(&device, 1, (uint)sizeof(Device));
++                if (!registered || !GetClientRect(_gameWindow, out Rect bounds) || !GetClipCursor(out oldClip)) return;
++                Point center = new() { X = bounds.Right / 2, Y = bounds.Bottom / 2 };
++                if (!ClientToScreen(_gameWindow, ref center) || Foreground() != _gameWindow) return;
++                clip = new Rect { Left = center.X, Top = center.Y, Right = center.X + 1, Bottom = center.Y + 1 };
++                clipped = ClipCursor(&clip);
++                if (!clipped) return;
++                Ready = true;
++                Logger.Info?.PrintMsg(LogClass.Hid, "Splatoon mouse gyro capture active.");
++                while (!_stop && !Down(0x1b) && Foreground() == _gameWindow)
++                {
++                    while (!_stop && PeekMessageW(out Message msg, window, 0, 0, 1))
++                    {
++                        if (msg.Id == Input)
++                        {
++                            Packet packet = default;
++                            uint size = (uint)sizeof(Packet);
++                            if (GetRawInputData(msg.LParam, ReadInput, &packet, ref size, (uint)sizeof(Header)) == size &&
++                                size == sizeof(Packet) && packet.Header.Type == 0 && (packet.Mouse.Flags & 1) == 0)
++                            {
++                                lock (_lock) { _dx += packet.Mouse.X; _dy += packet.Mouse.Y; }
++                            }
++                        }
++                        DispatchMessageW(ref msg);
++                    }
++                    MsgWaitForMultipleObjectsEx(0, 0, 10, 0x04ff, 4);
++                }
++            }
++            finally
++            {
++                if (!Ready && !_stop) Logger.Warning?.PrintMsg(LogClass.Hid, "Mouse gyro could not capture this game window.");
++                Ready = false;
++                if (clipped && GetClipCursor(out Rect current) && current.Left == clip.Left && current.Top == clip.Top &&
++                    current.Right == clip.Right && current.Bottom == clip.Bottom) ClipCursor(&oldClip);
++                if (registered && TryGetMouseRegistration(out Device active) && active.Target == window)
++                {
++                    Device restore = previous.Usage != 0 ? previous : new Device { Page = 1, Usage = 2, Flags = RemoveDevice };
++                    RegisterRawInputDevices(&restore, 1, (uint)sizeof(Device));
++                }
++                if (window != 0) DestroyWindow(window);
++                Ended = true;
++            }
++        }
++
++        public void Dispose()
++        {
++            _stop = true;
++            _thread.Join();
++        }
++    }
++}
+diff --git a/src/Ryujinx.Input/HLE/MouseAimOptions.cs b/src/Ryujinx.Input/HLE/MouseAimOptions.cs
+new file mode 100644
+--- /dev/null
++++ b/src/Ryujinx.Input/HLE/MouseAimOptions.cs
+@@ -0,0 +1,119 @@
++using Ryujinx.Common.Configuration;
++using Ryujinx.Common.Logging;
++using System;
++using System.Collections.Generic;
++using System.Globalization;
++using System.IO;
++using System.Threading;
++
++namespace Ryujinx.Input.HLE
++{
++    public sealed class MouseAimOptions
++    {
++        public const int DefaultKey = 0x76;
++        public bool Enabled { get; }
++        public int ToggleKey { get; }
++        public double Horizontal { get; }
++        public double Vertical { get; }
++        public bool Continuous { get; }
++        public bool PitchLead { get; }
++        public MouseAimBindings Buttons { get; }
++
++        private static readonly object Sync = new();
++        private static MouseAimOptions _current;
++        private static readonly CultureInfo Invariant = CultureInfo.InvariantCulture;
++        private static string FilePath => Path.Combine(AppDataManager.GamesDirPath, "0100c2500fc20000", "mouse-aim.ini");
++
++        public MouseAimOptions(bool enabled, int key, double horizontal, double vertical, bool continuous, MouseAimBindings buttons)
++            : this(enabled, key, horizontal, vertical, continuous, buttons, false) { }
++
++        public MouseAimOptions(bool enabled, int key, double horizontal, double vertical, bool continuous, MouseAimBindings buttons, bool pitchLead)
++        {
++            if (!ValidGain(horizontal) || !ValidGain(vertical) || !ValidKey(key)) throw new ArgumentOutOfRangeException();
++            Enabled = enabled; ToggleKey = key; Horizontal = horizontal; Vertical = vertical; Continuous = continuous;
++            Buttons = buttons ?? throw new ArgumentNullException(nameof(buttons));
++            PitchLead = pitchLead;
++        }
++
++        public static bool ValidGain(double n) => n >= .001 && n <= 2;
++        public static bool ValidKey(int k) => k is >= 0x30 and <= 0x39 or >= 0x41 and <= 0x5a or >= 0x70 and <= 0x87
++            or >= 0x60 and <= 0x69 or 0x09 or 0x0d or 0x20 or 0x21 or 0x22 or 0x23 or 0x24 or 0x2d or 0x2e;
++
++        private static MouseAimOptions Load()
++        {
++            bool enabled = Environment.GetEnvironmentVariable("RYUJINX_MOUSE_GYRO") == "1";
++            if (!double.TryParse(Environment.GetEnvironmentVariable("RYUJINX_MOUSE_GYRO_SENS"), NumberStyles.Float,
++                Invariant, out double x) || !ValidGain(x)) x = .06;
++            double y = Math.Min(2, x * 1.25);
++            int key = DefaultKey;
++            bool continuous = true;
++            bool pitchLead = false;
++            int[] assignments = MouseAimBindings.DefaultAssignments();
++            try
++            {
++                if (File.Exists(FilePath))
++                {
++                    foreach (string line in File.ReadAllLines(FilePath))
++                    {
++                        string[] parts = line.Split('=', 2);
++                        if (parts.Length != 2) continue;
++                        string value = parts[1];
++                        if (parts[0].Length == 6 && parts[0].StartsWith("mouse", StringComparison.Ordinal))
++                        {
++                            int button = parts[0][5] - '1';
++                            int action = MouseAimBindings.Find(value);
++                            if ((uint)button < assignments.Length && action >= 0) assignments[button] = action;
++                            continue;
++                        }
++                        switch (parts[0])
++                        {
++                            case "enabled" when bool.TryParse(value, out bool on): enabled = on; break;
++                            case "key" when int.TryParse(value, out int vk) && ValidKey(vk): key = vk; break;
++                            case "x" when double.TryParse(value, NumberStyles.Float, Invariant, out double gx) && ValidGain(gx): x = gx; break;
++                            case "y" when double.TryParse(value, NumberStyles.Float, Invariant, out double gy) && ValidGain(gy): y = gy; break;
++                            case "continuous" when bool.TryParse(value, out bool mode): continuous = mode; break;
++                            case "pitch_lead" when bool.TryParse(value, out bool lead): pitchLead = lead; break;
++                        }
++                    }
++                }
++            }
++            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
++            {
++                Logger.Warning?.PrintMsg(LogClass.Hid, $"Could not read mouse aim settings: {e.Message}");
++            }
++            return new MouseAimOptions(enabled, key, x, y, continuous, new MouseAimBindings(assignments), pitchLead);
++        }
++
++        public static MouseAimOptions Current
++        {
++            get
++            {
++                var current = Volatile.Read(ref _current);
++                if (current != null) return current;
++                lock (Sync) return _current ??= Load();
++            }
++        }
++
++        public void Save()
++        {
++            lock (Sync)
++            {
++                string path = FilePath;
++                Directory.CreateDirectory(Path.GetDirectoryName(path));
++                string tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
++                try
++                {
++                    var lines = new List<string> { "enabled=" + Enabled, "key=" + ToggleKey.ToString(Invariant),
++                        "x=" + Horizontal.ToString("R", Invariant), "y=" + Vertical.ToString("R", Invariant), "continuous=" + Continuous };
++                    for (int i = 0; i < MouseAimBindings.Count; i++)
++                        lines.Add("mouse" + (i + 1).ToString(Invariant) + "=" + MouseAimBindings.NameOf(Buttons[i]));
++                    lines.Add("pitch_lead=" + PitchLead);
++                    File.WriteAllLines(tmp, lines);
++                    File.Move(tmp, path, true);
++                    Volatile.Write(ref _current, this);
++                }
++                finally { if (File.Exists(tmp)) File.Delete(tmp); }
++            }
++        }
++    }
++}
+diff --git a/src/Ryujinx.Input/HLE/YawRateWindow.cs b/src/Ryujinx.Input/HLE/YawRateWindow.cs
+new file mode 100644
+--- /dev/null
++++ b/src/Ryujinx.Input/HLE/YawRateWindow.cs
+@@ -0,0 +1,35 @@
++using System;
++
++namespace Ryujinx.Input.HLE
++{
++    // Average only the rate channel over one 125 Hz mouse interval. The pose
++    // still consumes every count immediately. Splatoon may read the latest
++    // rate between USB reports while the host refreshes HID about every 1 ms.
++    internal sealed class YawRateWindow
++    {
++        private const double Span = .008;
++        private readonly double[] _times = new double[128];
++        private readonly double[] _angles = new double[128];
++        private int _next, _count;
++
++        internal void Reset() => _count = _next = 0;
++
++        internal float Update(double angle, double seconds)
++        {
++            if (seconds <= 0 || seconds > .25) { Reset(); return 0; }
++            _times[_next] = seconds;
++            _angles[_next] = angle;
++            _next = (_next + 1) % _times.Length;
++            _count = Math.Min(_count + 1, _times.Length);
++            double remaining = Span, sum = 0;
++            for (int i = 1; i <= _count && remaining > 0; i++)
++            {
++                int index = (_next - i + _times.Length) % _times.Length;
++                double fraction = Math.Min(1, remaining / _times[index]);
++                sum += _angles[index] * fraction;
++                remaining -= _times[index];
++            }
++            return (float)(sum / Span);
++        }
++    }
++}
+diff --git a/src/Ryujinx.Input/HLE/MouseAimBindings.cs b/src/Ryujinx.Input/HLE/MouseAimBindings.cs
+new file mode 100644
+--- /dev/null
++++ b/src/Ryujinx.Input/HLE/MouseAimBindings.cs
+@@ -0,0 +1,47 @@
++using Ryujinx.HLE.HOS.Services.Hid;
++using System;
++
++namespace Ryujinx.Input.HLE
++{
++    public sealed class MouseAimBindings
++    {
++        public const int Count = 5;
++        private static readonly (string Name, ControllerKeys Key)[] Actions =
++        {
++            ("None", 0), ("ZR", ControllerKeys.Zr), ("ZL", ControllerKeys.Zl), ("R", ControllerKeys.R), ("L", ControllerKeys.L),
++            ("A", ControllerKeys.A), ("B", ControllerKeys.B), ("X", ControllerKeys.X), ("Y", ControllerKeys.Y),
++            ("LStick", ControllerKeys.LStick), ("RStick", ControllerKeys.RStick),
++            ("DpadUp", ControllerKeys.DpadUp), ("DpadDown", ControllerKeys.DpadDown),
++            ("DpadLeft", ControllerKeys.DpadLeft), ("DpadRight", ControllerKeys.DpadRight),
++            ("Plus", ControllerKeys.Plus), ("Minus", ControllerKeys.Minus)
++        };
++        private readonly int[] _assignments;
++        public static int ActionCount => Actions.Length;
++        public static string NameOf(int action) => Actions[action].Name;
++        public int this[int button] => _assignments[button];
++        public static int[] DefaultAssignments() => new[] { 1, 2, 0, 0, 0 };
++
++        public MouseAimBindings(int[] assignments)
++        {
++            if (assignments.Length != Count) throw new ArgumentException(nameof(assignments));
++            _assignments = (int[])assignments.Clone();
++            foreach (int action in _assignments)
++                if ((uint)action >= Actions.Length) throw new ArgumentOutOfRangeException(nameof(assignments));
++        }
++
++        internal static int Find(string name)
++        {
++            for (int i = 0; i < Actions.Length; i++)
++                if (Actions[i].Name == name) return i;
++            return -1;
++        }
++
++        internal ControllerKeys Map(int pressedMask)
++        {
++            ControllerKeys buttons = 0;
++            for (int i = 0; i < Count; i++)
++                if ((pressedMask & (1 << i)) != 0) buttons |= Actions[_assignments[i]].Key;
++            return buttons;
++        }
++    }
++}
+diff --git a/src/Ryujinx/UI/Views/Input/KeyboardInputView.axaml.cs b/src/Ryujinx/UI/Views/Input/KeyboardInputView.axaml.cs
+--- a/src/Ryujinx/UI/Views/Input/KeyboardInputView.axaml.cs
++++ b/src/Ryujinx/UI/Views/Input/KeyboardInputView.axaml.cs
+@@ -23,6 +23,7 @@
+         public KeyboardInputView()
+         {
+             InitializeComponent();
++            MouseAimSettingsPanel.Attach(this, Ryujinx.Ava.Common.Locale.LocaleManager.Instance.CurrentLanguageCode);
+ 
+             foreach (ILogical visual in SettingButtons.GetLogicalDescendants())
+             {
+diff --git a/src/Ryujinx/UI/Views/Input/MouseAimSettingsPanel.cs b/src/Ryujinx/UI/Views/Input/MouseAimSettingsPanel.cs
+new file mode 100644
+--- /dev/null
++++ b/src/Ryujinx/UI/Views/Input/MouseAimSettingsPanel.cs
+@@ -0,0 +1,124 @@
++using Avalonia;
++using Avalonia.Controls;
++using Avalonia.Layout;
++using Ryujinx.Input.HLE;
++using System;
++using System.Collections.Generic;
++using System.Globalization;
++using System.IO;
++
++namespace Ryujinx.Ava.UI.Views.Input
++{
++    public static class MouseAimSettingsPanel
++    {
++        public static void Attach(UserControl view, string language)
++        {
++            if (!OperatingSystem.IsWindows() || view.Content is not StackPanel root) return;
++            bool pt = language?.StartsWith("pt", StringComparison.OrdinalIgnoreCase) == true;
++            string L(string portuguese, string english) => pt ? portuguese : english;
++
++            var heading = L("Mirar com Mouse · Splatoon 3", "Aim with Mouse · Splatoon 3");
++            var open = new Button { Content = heading, HorizontalAlignment = HorizontalAlignment.Left,
++                Margin = new Thickness(0, 0, 0, 4) };
++            var panel = new StackPanel { Spacing = 4 };
++            var enabled = new CheckBox { Content = L("Ativar para o jogador 1", "Enable for player 1") };
++            var continuous = new CheckBox { Content = L("Resposta contínua no giro horizontal", "Continuous horizontal response") };
++            var keys = new List<int>();
++            var labels = new List<string>();
++            void Add(int code, string label) { keys.Add(code); labels.Add(label); }
++            for (int i = 1; i <= 24; i++) Add(0x6f + i, "F" + i);
++            for (int i = 'A'; i <= 'Z'; i++) Add(i, ((char)i).ToString());
++            for (int i = 0; i <= 9; i++) { Add('0' + i, i.ToString()); Add(0x60 + i, "Num " + i); }
++            Add(0x09, "Tab"); Add(0x0d, "Enter"); Add(0x20, L("Espaço", "Space")); Add(0x21, "Page Up");
++            Add(0x22, "Page Down"); Add(0x23, "End"); Add(0x24, "Home"); Add(0x2d, "Insert"); Add(0x2e, "Delete");
++            var shortcut = new ComboBox { ItemsSource = labels };
++            var x = new TextBox();
++            var y = new TextBox();
++            var status = new TextBlock();
++            var apply = new Button { Content = L("Salvar mira", "Save aim settings") };
++            panel.Children.Add(enabled);
++            panel.Children.Add(new TextBlock { Text = L("Tecla para capturar e soltar o mouse", "Capture and release key") });
++            panel.Children.Add(shortcut);
++            panel.Children.Add(new TextBlock { Text = L("Sensibilidade horizontal (%)", "Horizontal sensitivity (%)") });
++            panel.Children.Add(x);
++            panel.Children.Add(new TextBlock { Text = L("Sensibilidade vertical (%)", "Vertical sensitivity (%)") });
++            panel.Children.Add(y);
++            panel.Children.Add(continuous);
++            var pitchLead = new CheckBox { Content = L("Antecipar mira vertical (experimental)", "Anticipate vertical aim (experimental)") };
++            panel.Children.Add(pitchLead);
++            panel.Children.Add(new TextBlock { Text = L("Botões durante a mira", "Buttons while aiming") });
++            string[] mouseLabels = { L("Mouse 1 · Esquerdo", "Mouse 1 · Left"), L("Mouse 2 · Direito", "Mouse 2 · Right"),
++                L("Mouse 3 · Rodinha", "Mouse 3 · Middle"), L("Mouse 4 · Lateral 1", "Mouse 4 · Side 1"),
++                L("Mouse 5 · Lateral 2", "Mouse 5 · Side 2") };
++            var actionLabels = new List<string>();
++            for (int i = 0; i < MouseAimBindings.ActionCount; i++)
++            {
++                actionLabels.Add(MouseAimBindings.NameOf(i) switch
++                {
++                    "None" => L("Sem função", "Unassigned"),
++                    "ZR" => L("ZR · Atirar", "ZR · Fire"), "ZL" => L("ZL · Nadar", "ZL · Swim"),
++                    "R" => L("R · Arma secundária", "R · Sub weapon"), "B" => L("B · Pular", "B · Jump"),
++                    "Y" => L("Y · Centralizar", "Y · Recenter"), "RStick" => L("R3 · Especial", "R3 · Special"),
++                    "LStick" => L("L3 · Clique esquerdo do controle", "L3 · Left stick click"),
++                    "DpadUp" => "D-pad ↑", "DpadDown" => "D-pad ↓", "DpadLeft" => "D-pad ←", "DpadRight" => "D-pad →",
++                    "Plus" => "+", "Minus" => "−", var name => name
++                });
++            }
++            var bindings = new ComboBox[MouseAimBindings.Count];
++            for (int i = 0; i < bindings.Length; i++)
++            {
++                var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
++                row.Children.Add(new TextBlock { Text = mouseLabels[i], Width = 123, VerticalAlignment = VerticalAlignment.Center });
++                bindings[i] = new ComboBox { ItemsSource = actionLabels, Width = 180 };
++                row.Children.Add(bindings[i]);
++                panel.Children.Add(row);
++            }
++            var body = new StackPanel { Spacing = 6, Width = 332 };
++            body.Children.Add(new ScrollViewer { Content = panel, MaxHeight = 380 });
++            body.Children.Add(status);
++            body.Children.Add(apply);
++
++            var flyout = new Flyout { Content = body };
++            open.Flyout = flyout;
++            flyout.Opening += (_, _) =>
++            {
++                MouseAimOptions opts = MouseAimOptions.Current;
++                enabled.IsChecked = opts.Enabled;
++                continuous.IsChecked = opts.Continuous;
++                pitchLead.IsChecked = opts.PitchLead;
++                shortcut.SelectedIndex = keys.IndexOf(opts.ToggleKey);
++                x.Text = (opts.Horizontal / .0006).ToString("0.###", CultureInfo.CurrentCulture);
++                y.Text = (opts.Vertical / .0006).ToString("0.###", CultureInfo.CurrentCulture);
++                for (int i = 0; i < bindings.Length; i++) bindings[i].SelectedIndex = opts.Buttons[i];
++                status.Text = "";
++            };
++            static bool TryGain(string value, out double gain)
++            {
++                bool parsed = double.TryParse(value?.Replace(',', '.'), NumberStyles.Float, CultureInfo.InvariantCulture, out double percent);
++                gain = percent * .0006;
++                return parsed && MouseAimOptions.ValidGain(gain);
++            }
++            apply.Click += (_, _) =>
++            {
++                if (shortcut.SelectedIndex < 0 || !TryGain(x.Text, out double gx) || !TryGain(y.Text, out double gy))
++                {
++                    status.Text = L("Use um valor entre 2 e 3333%.", "Enter a value from 2 to 3333%.");
++                    return;
++                }
++                try
++                {
++                    var assignments = new int[MouseAimBindings.Count];
++                    for (int i = 0; i < assignments.Length; i++) assignments[i] = bindings[i].SelectedIndex;
++                    new MouseAimOptions(enabled.IsChecked == true, keys[shortcut.SelectedIndex], gx, gy, continuous.IsChecked == true,
++                        new MouseAimBindings(assignments), pitchLead.IsChecked == true).Save();
++                    flyout.Hide();
++                }
++                catch (Exception e) when (e is IOException or UnauthorizedAccessException)
++                {
++                    status.Text = L("Falha ao salvar as opções de mira.", "Could not save aim settings.");
++                }
++            };
++            root.Children.Insert(0, open);
++        }
++    }
++}

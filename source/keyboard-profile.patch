@@ -1,0 +1,14 @@
+diff --git a/src/Ryujinx/UI/ViewModels/Input/InputViewModel.cs b/src/Ryujinx/UI/ViewModels/Input/InputViewModel.cs
+--- a/src/Ryujinx/UI/ViewModels/Input/InputViewModel.cs
++++ b/src/Ryujinx/UI/ViewModels/Input/InputViewModel.cs
+@@ -1200,4 +1200,10 @@
+         private void ApplySelectedProfileSilently(string profileName)
+         {
+             SetSelectedProfileSilently(profileName);
++            // Refreshing the profile list while opening the editor must preserve
++            // the active player's bindings when no named profile is linked.
++            if (IsDefaultProfileName(profileName))
++            {
++                return;
++            }
+ 
