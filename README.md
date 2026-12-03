@@ -1,31 +1,48 @@
-# Mira com Mouse para Ryujinx-Nextendo
+# Mouse Aim for Ryujinx-Nextendo
 
-Jogue Splatoon 3 com teclado e mouse no Windows x64. O deslocamento do mouse alimenta o sensor de movimento do Pro Controller emulado. A câmera, os limites de inclinação e parte da resposta da mira continuam sob controle do jogo. Projeto comunitário independente.
+Play Splatoon 3 with a keyboard and mouse on 64-bit Windows. Mouse movement drives the motion sensor of an emulated Pro Controller. Splatoon 3 still controls how the camera responds and how far it can tilt. This is an independent community project.
 
-## Instalar
+## Install
 
-1. Baixe e abra **Instalar-Mira.exe** na [última release](https://github.com/yurimg31/ryujinx-mouse-aim/releases/latest).
-2. Escolha **Baixar Nextendo e instalar a mira** e clique em **Instalar**. Se já tiver o emulador, escolha **Usar um Nextendo que já está instalado**. O instalador procura a instalação anterior, a pasta ao lado do instalador, um Ryujinx em execução, Downloads e pastas Games. **Procurar** aceita a pasta com Ryujinx.exe ou a pasta acima de publish.
-3. Abra **Nextendo com Mira** na área de trabalho. Na primeira instalação, faça a configuração inicial do Nextendo com os arquivos do seu console, sua cópia do jogo e, para serviços que a exigirem, sua própria conta.
+1. Download and run **Instalar-Mira.exe** from the [latest release](https://github.com/yurimg31/ryujinx-mouse-aim/releases/latest).
+2. Choose an installation mode and click **Instalar** (Install). The installer uses Portuguese labels.
 
-A instalação automática consulta as releases do [Nextendo](https://git.nextendo.network/NextendoNetwork/Ryujinx-Nextendo/releases) e da mira. Se o Nextendo avançar antes de haver uma mira compatível, o instalador mostra as duas versões e oferece a combinação validada. A v4 é para Nextendo **1.10.7 Windows x64**. A identidade do executável e do pacote oficial é conferida por SHA-256. Para uma instalação existente, o executável com a mira é criado ao lado do original. Se o GitHub estiver indisponível, o instalador pode usar a mira embutida. Uma instalação nova precisa de acesso ao servidor de downloads oficial.
+   | What you want to do | Option to select |
+   | --- | --- |
+   | Download Nextendo and install mouse aim | **Baixar Nextendo e instalar a mira** |
+   | Add mouse aim to an existing installation | **Usar um Nextendo que já está instalado** |
 
-## Jogar
+   For an existing installation, the installer looks for a previous install, checks next to the installer, checks for a running Ryujinx instance, and searches Downloads and Games folders. If needed, click **Procurar...** (Browse) and select the folder containing `Ryujinx.exe` or the parent of the `publish` folder.
+3. Open the **Nextendo com Mira** desktop shortcut. On a fresh installation, set up Nextendo with your own console files, your copy of the game, and your account for services that require one.
 
-Nas configurações de controles do Nextendo, selecione **Jogador 1 → Teclado → Pro Controller** e abra **Mirar com Mouse – Splatoon 3**. Defina a sensibilidade horizontal e vertical, os botões do mouse e a tecla de captura. Salve a mira e aplique as configurações de controle. Ative os controles por movimento dentro do Splatoon 3. Com a janela do jogo em foco, **F7** captura ou solta o mouse por padrão.
+Mouse Aim v4 supports **Nextendo 1.10.7 for Windows x64**. The installer checks the latest releases of both projects. If a new Nextendo version comes out before a compatible mouse aim update, the installer shows both versions and offers the tested combination. [Nextendo releases](https://git.nextendo.network/NextendoNetwork/Ryujinx-Nextendo/releases)
 
-**Antecipar mira vertical** é opcional. Experimente no treino mantendo a mesma sensibilidade para comparar. O controle virtual adianta ligeiramente a inclinação durante o movimento e volta ao ângulo medido após a parada. A integração de rede e o funcionamento de partidas entre PCs não foram validados por este projeto.
+The installer verifies the official package and executable using SHA-256. For an existing installation, it places the mouse aim executable alongside the original. If GitHub is unavailable, the installer can use its bundled mouse aim patch. A fresh installation needs access to Nextendo’s official download server.
 
-## Atualizar ou remover
+## Play Splatoon 3
 
-Execute o instalador novamente para atualizar. O modo automático guarda o emulador em `%LOCALAPPDATA%\NextendoMouseAim\versions`. Para voltar ao emulador original, execute **Ryujinx.exe**. Para retirar a integração, feche o emulador e remova **Ryujinx.MouseAim.exe**, **MouseAim.Start.exe** e o atalho **Nextendo com Mira**. Preserve as pastas de dados e saves.
+1. Open Nextendo’s input settings. For **Player 1**, select **Keyboard** as the input device and **Pro Controller** as the controller type.
+2. Open **Aim with Mouse · Splatoon 3**. Enable mouse aim, set horizontal and vertical sensitivity, assign the mouse buttons, and choose a capture key. Save your aim settings and apply the controller settings.
+3. Enable **Motion Controls** in Splatoon 3. With the game window focused, press **F7** to capture the mouse. Press it again to release it. If you changed the capture key, use that key instead.
 
-## Desenvolvimento e créditos
+**Anticipate vertical aim (experimental)** makes the virtual controller tilt slightly ahead of the measured angle while the mouse is moving. When the mouse stops, the tilt settles back to the measured angle. To see whether you prefer it, try it on and off in the training room at the same sensitivity. Network integration and multiplayer between PCs have yet to be verified by this project.
 
-Este projeto foi **vibe codado com auxílio do OpenAI Codex**. O autor orientou o comportamento e testou a mira no jogo. O código do instalador é C# com Windows Forms e .NET Framework. O pacote da mira contém os blocos necessários para reproduzir o executável validado e um manifesto de integridade.
+## Update or remove
 
-- **Ryujinx Team and Contributors** e **NextendoNetwork** desenvolveram o emulador, o sistema de entrada, a interface e a distribuição que este projeto usa. [Ryujinx-Nextendo](https://git.nextendo.network/NextendoNetwork/Ryujinx-Nextendo)
-- A matemática do sensor virtual foi adaptada do **Kalamar**. Os avisos de licença incluem **The Kalamar contributors**, **Valiantsin Dzerakh** e **daniel-madrid-07**, creditado no trabalho anterior de mouse para giroscópio. [Kalamar](https://github.com/CyriacFR/Kalamar) · [Avisos de licença](source/licenses)
-- O espelho público de **KKiiya** serviu de referência para compilar e comparar a camada de entrada. **Savage Wind**, **Longshot** e **Epic KM** foram consultados para comparar abordagens de mira. [Espelho do Nextendo](https://github.com/KKiiya/Ryujinx-Nextendo) · [Savage Wind](https://github.com/Revivedx/SavageWindRecomp) · [Longshot](https://github.com/Recomper/Longshot) · [Epic KM](https://github.com/Alios5/epic-km)
+Run the installer again to update. Automatic installation stores the emulator in `%LOCALAPPDATA%\NextendoMouseAim\versions`. To launch the original emulator, open `Ryujinx.exe`.
 
-Para compilar o instalador no Windows, execute `.\build.ps1`. O resultado fica em `dist\Instalar-Mira.exe`. Para testar download, reconstrução do executável, reinstalação e atalho em uma pasta isolada, execute `.\tools\test.ps1`. O código da integração está no [patch da mira](source/mouse-gyro.patch), com as [instruções para mantenedores](source/README.md) e a [correção de perfis](source/keyboard-profile.patch). Para gerar novamente o pacote de distribuição a partir dos executáveis exatos da v4, use `python tools/make_payload.py Ryujinx.exe Ryujinx.MouseGyro4.exe`.
+To remove mouse aim, close the emulator, delete `Ryujinx.MouseAim.exe` and `MouseAim.Start.exe`, and remove the **Nextendo com Mira** desktop shortcut. Keep your data and save folders.
+
+## Development and credits
+
+This project was **vibe coded with help from OpenAI Codex**. The author guided the design and tested the aiming behavior in-game. The installer is written in C# using Windows Forms and .NET Framework. The patch package contains the data needed to reconstruct the tested executable and a manifest for integrity checks.
+
+- **Ryujinx Team and Contributors** and **NextendoNetwork** developed the emulator, input system, interface, and distribution this project builds on. [Ryujinx-Nextendo](https://git.nextendo.network/NextendoNetwork/Ryujinx-Nextendo)
+- The virtual sensor math was adapted from **Kalamar**. The license notices credit **The Kalamar contributors**, **Valiantsin Dzerakh**, and **daniel-madrid-07** for earlier mouse-to-gyro work. [Kalamar](https://github.com/CyriacFR/Kalamar) · [License notices](source/licenses)
+- **KKiiya**’s public mirror served as a reference for building and comparing the input layer. **Savage Wind**, **Longshot**, and **Epic KM** served as references for comparing approaches to mouse aim. [Nextendo mirror](https://github.com/KKiiya/Ryujinx-Nextendo) · [Savage Wind](https://github.com/Revivedx/SavageWindRecomp) · [Longshot](https://github.com/Recomper/Longshot) · [Epic KM](https://github.com/Alios5/epic-km)
+
+## Build and test
+
+On Windows, run `.\build.ps1` to build `dist\Instalar-Mira.exe`. Run `.\tools\test.ps1` to test the download, executable reconstruction, reinstallation, and shortcut creation in an isolated folder. [Mouse aim patch](source/mouse-gyro.patch) · [Maintainer instructions](source/README.md) · [Keyboard profile fix](source/keyboard-profile.patch)
+
+To regenerate the distribution package from the exact v4 executables, run `python tools/make_payload.py Ryujinx.exe Ryujinx.MouseGyro4.exe`.
